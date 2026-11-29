@@ -438,6 +438,7 @@ export function trackRenderComplete(
     gpuRenderer?: string;
     deWorkerEncode?: boolean;
     deVerifyArmed?: number;
+    deVerifyTruthUnstable?: number;
     deVerifyChecked?: number;
     deVerifyMinDb?: number;
     deVerifyMaxShiftObserved?: number;
@@ -610,6 +611,7 @@ export function trackRenderComplete(
       gpu_renderer: directOrCapture(props.gpuRenderer, props.captureDeGpuRenderer),
       de_worker_encode: props.deWorkerEncode,
       de_verify_armed: props.deVerifyArmed,
+      de_verify_truth_unstable: props.deVerifyTruthUnstable,
       de_verify_checked: props.deVerifyChecked,
       de_verify_min_db: props.deVerifyMinDb,
       de_verify_max_shift_observed: props.deVerifyMaxShiftObserved,

@@ -223,6 +223,7 @@ function aggregateDrawElement(
     gpuRenderer: gpuRenderers.length > 0 ? gpuRenderers.join("|") : undefined,
     workerEncode: perfs.some((p) => p.deWorkerEncode),
     verifyArmed: perfs.reduce((sum, p) => sum + (p.deVerifyArmed ?? 0), 0),
+    verifyTruthUnstable: perfs.reduce((sum, p) => sum + (p.deVerifyTruthUnstable ?? 0), 0),
     verifyChecked: drain?.verifyChecked ?? 0,
     verifyMinDb: roundDb(drain?.verifyMinDb),
     verifyMaxShiftObserved: drain?.verifyMaxShiftObserved,

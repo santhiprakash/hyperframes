@@ -40,6 +40,7 @@ import { readReferenceBackground } from "./referenceBackground.js";
 import { holdRenderFrameVideos } from "./renderFrameVideoHold.js";
 import { asDrawElementCaptureFailure, DrawElementCaptureError } from "./drawElementCaptureError.js";
 import { encodePng } from "../utils/alphaBlit.js";
+import { regionShift, resolveDeVerifyMaxShift } from "../utils/psnr.js";
 import {
   DEFAULT_SAMPLES_PER_FRAME,
   MotionBlurAccumulator,
@@ -370,6 +371,8 @@ export interface CaptureSession {
    * DrawElementVerificationError and the orchestrator re-renders via the
    * screenshot path. */
   deVerifyFrames?: Map<number, Buffer>;
+  /** Self-verify samples skipped at arming because the truth reference itself is nondeterministic. */
+  deVerifyTruthUnstable?: number;
   /** Low-cardinality init-gate reason when drawElement routed to baseline (telemetry). */
   deGateReason?: string;
   /**
@@ -6296,6 +6299,21 @@ export async function seekDeVerifyTruth(
   );
 }
 
+/**
+ * Truth-stability verdict for one self-verify sample: `true` when the two
+ * back-to-back truth screenshots agree (identical bytes, or a worst-region
+ * shift within `ceiling`), `false` when they disagree beyond it, and
+ * `undefined` when the shift metric itself failed.
+ */
+async function truthStability(a: Buffer, b: Buffer, ceiling: number): Promise<boolean | undefined> {
+  if (a.equals(b)) return true;
+  try {
+    return (await regionShift(a, b)) <= ceiling;
+  } catch {
+    return undefined;
+  }
+}
+
 export async function captureDeVerificationFrames(
   session: CaptureSession,
   page: Page,
@@ -6362,6 +6380,9 @@ export async function captureDeVerificationFrames(
     : session.onBeforeCapture;
   const seekTo = (t: number): Promise<void> => seekDeVerifyTruth(truthPage, t, !isolated);
   const frames = new Map<number, Buffer>();
+  let unstableTruths = 0;
+  // A truth reference that moves more than the ceiling cannot adjudicate it.
+  const maxShift = resolveDeVerifyMaxShift();
   try {
     await seekTo(quantizeTimeToFrame(0, fps));
     // Force one frame so lazy tween initialization paints at t=0 state.
@@ -6385,7 +6406,18 @@ export async function captureDeVerificationFrames(
       // a tick after seek()); waiting on rAF via evaluate deadlocks, headless fires it only
       // when a frame is produced.
       await pageScreenshotCapture(truthPage, session.options);
-      frames.set(idx, await pageScreenshotCapture(truthPage, session.options));
+      const truthA = await pageScreenshotCapture(truthPage, session.options);
+      const truthB = await pageScreenshotCapture(truthPage, session.options);
+      const stability = await truthStability(truthA, truthB, maxShift);
+      if (stability === false) {
+        unstableTruths += 1;
+        logInitPhase(
+          `drawElement self-verify sample ${idx} skipped: truth reference is nondeterministic (shift above ${maxShift}/255)`,
+        );
+        continue;
+      }
+      // Metric failure: arm anyway so the PSNR floor keeps its main strength.
+      frames.set(idx, truthB);
     }
     // The render's own page goes back to frame 0 so its first seek starts like an unverified render.
     if (!isolated) await seekTo(quantizeTimeToFrame(0, fps));
@@ -6393,8 +6425,10 @@ export async function captureDeVerificationFrames(
     if (isolated) await truthPage.close().catch(() => {});
   }
   session.deVerifyFrames = frames;
+  session.deVerifyTruthUnstable = unstableTruths;
   logInitPhase(
-    `drawElement self-verify armed: ${frames.size} ground-truth frame(s) @ [${[...frames.keys()].join(", ")}] of ${totalFrames}`,
+    `drawElement self-verify armed: ${frames.size} ground-truth frame(s) @ [${[...frames.keys()].join(", ")}] of ${totalFrames}` +
+      (unstableTruths > 0 ? ` (${unstableTruths} skipped: nondeterministic truth)` : ""),
   );
 }
 
@@ -6484,6 +6518,7 @@ export function getCapturePerfSummary(session: CaptureSession): CapturePerfSumma
     deFallbackTrigger: session.deFallbackTrigger,
     deWorkerEncode: session.workerEncodeEnabled ?? false,
     deVerifyArmed: session.deVerifyFrames?.size ?? 0,
+    deVerifyTruthUnstable: session.deVerifyTruthUnstable ?? 0,
     deVerifyInitMs: session.deVerifyInitMs ?? 0,
     deBoundaryFrames: session.clipBoundaryFrames?.size ?? 0,
     deRiskFrames: session.deRiskFrames?.size ?? 0,

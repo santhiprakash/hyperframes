@@ -810,14 +810,12 @@ export function selectVerifySampleIndicesForTask(
  * so an explicit `--experimental-fast-capture --workers N` render shipped
  * unverified drawElement frames. On a 16GB host, two concurrent
  * hardware-GPU Chrome instances hit the documented compositor-tile-eviction
- * damage class (frames displaced into vertical strips for one worker's
- * whole range — reads as "corruption from the exact worker boundary").
+ * damage class (vertical-strip displacement across one worker's range).
  *
  * After a worker's range completes, re-read its captured files for the
  * sampled indices and PSNR-compare against the session's ground truth.
  * A breach throws `DrawElementVerificationError`, which the orchestrator's
- * existing pinned-fallback retry converts into a screenshot re-render —
- * the same recovery the streaming drain gets.
+ * existing pinned-fallback retry converts into a screenshot re-render.
  */
 /** HF_DE_PAR_DEBUG=1 gated per-worker trace line (message built lazily). */
 function logParDebug(message: () => string): void {
@@ -827,11 +825,10 @@ function logParDebug(message: () => string): void {
 /**
  * Throw the verification error for a sample that breaches either gate — below
  * the PSNR floor (magnitude damage) or above the region-shift ceiling
- * (low-contrast content missing, issue #3345); log the pass otherwise. Split
- * from the sampling loop for the complexity gate.
+ * (low-contrast content missing, issue #3345); log the pass otherwise.
  *
- * `metrics.shift` is undefined when the observe-only shift sample failed —
- * the enforced PSNR gate still runs, the shift gate is skipped for it.
+ * `metrics.shift` is undefined when the shift sample failed — the enforced
+ * PSNR gate still runs, the shift gate is skipped for it.
  *
  * Exported for testing; the gate decision is a pure metrics read.
  */
@@ -873,8 +870,7 @@ export function assertDiskSampleVerified(
       },
     );
   }
-  // The observed max only feeds telemetry on the streaming drain
-  // (verifyMaxShiftObserved); the disk path logs each sample's shift here.
+  // The observed max feeds drain telemetry only; the disk path logs each shift here.
   console.error(
     `[Parallel] drawElement disk self-verify passed (worker ${workerId}, frame ${idx}, ` +
       `${metrics.db === Infinity ? "inf" : metrics.db.toFixed(1)}dB, ` +
@@ -905,23 +901,15 @@ export function isFfmpegInfrastructureFailure(err: unknown): boolean {
 }
 
 /**
- * Compare one captured frame file against its ground truth. Returns the
- * PSNR + worst-region shift — `shift` is undefined when the shift sample
- * itself failed — or null on per-sample noise (readFile races, transient
- * EPERM, unparseable ffmpeg output on a single sample): a skipped sample is
- * not damage evidence and must not fail the capture. Re-throws when the PSNR
- * side's error shape indicates the ffmpeg install itself is broken (missing
- * binary or a missing `psnr` filter): the drawElement self-verify safety net
- * cannot possibly run in that state, and continuing would silently ship
- * every remaining frame unverified.
- *
- * The shift metric is observe-only and its ffmpeg chain uses `blend`, which
- * the bootstrap preflight doesn't cover — it runs under its own catch (log
- * and move on) so a shift failure can neither forfeit the enforced PSNR
- * result nor hit the infrastructure abort. The PSNR gate stays exactly as
- * strong as on main.
- *
- * Exported for testing.
+ * Compare one captured frame file against its ground truth: the PSNR plus
+ * the worst-region shift (`shift` undefined when that sample itself failed),
+ * or null on per-sample noise (readFile races, transient EPERM, one bad
+ * ffmpeg parse): a skipped sample is not damage evidence. Re-throws when the
+ * PSNR side's error shape says ffmpeg itself is broken — the self-verify
+ * safety net cannot run and continuing would ship frames unverified. The
+ * shift chain's unpreflighted `blend` runs under its own catch: a shift
+ * failure neither forfeits the PSNR result nor trips the abort. Exported
+ * for testing.
  */
 export async function metricsForDiskSample(
   framePath: string,

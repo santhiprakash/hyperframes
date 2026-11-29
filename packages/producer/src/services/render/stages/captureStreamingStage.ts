@@ -390,7 +390,7 @@ export interface CaptureStreamingStageInput {
 export interface DeDrainStats {
   verifyChecked: number;
   verifyMinDb?: number;
-  /** Max worst-region mean shift (1/255) seen across verified samples; the observe-only gate's tuning signal. */
+  /** Max worst-region mean shift (1/255) seen across verified samples; the shift gate's tuning signal. */
   verifyMaxShiftObserved?: number;
   blankSuspects: number;
   blankDeterministicAccepts: number;
@@ -417,9 +417,7 @@ export type CaptureStreamingStageResult =
       success: false;
     };
 
-// psnrDb moved to @hyperframes/engine (utils/psnr.ts) so the parallel
-// disk-path verify (parallelCoordinator) and this drain guard share one
-// comparison implementation.
+// psnrDb lives in @hyperframes/engine so the disk path and this drain share one comparison.
 
 // ── drawElement drain-time safety checks (ungated-release safety net) ──
 // Shared by the sequential worker-encode loop and the interleaved parallel
@@ -448,8 +446,9 @@ function createDrainFrameGuard(args: {
   //    a. PSNR below HF_DE_VERIFY_MIN_DB (default 32) fails closed: a
   //       whole-frame magnitude average a missing low-contrast element gets
   //       diluted under (#3345).
-  //    b. Region shift above HF_DE_VERIFY_MAX_SHIFT (observe-only when unset;
-  //       1/255 worst ~96px region mean): encoder noise cancels, absence cannot.
+  //    b. Region shift above the verify ceiling (default 2/255; 1/255
+  //       worst ~96px region mean; HF_DE_VERIFY_MAX_SHIFT overrides in
+  //       [1,64]): encoder noise cancels, absence cannot.
   // A DrawElementVerificationError propagates to the orchestrator, which
   // re-renders the whole job via the screenshot path (never-wrong fallback).
   // Clamp to a defensible band: below ~10dB even severe damage passes (the
@@ -468,8 +467,8 @@ function createDrainFrameGuard(args: {
     });
   }
   const rawShiftEnv = process.env.HF_DE_VERIFY_MAX_SHIFT;
-  if (rawShiftEnv !== undefined && verifyMaxShift === undefined) {
-    log.warn("[Render] HF_DE_VERIFY_MAX_SHIFT out of range [1,64]; shift gate stays observe-only", {
+  if (rawShiftEnv !== undefined && Number(rawShiftEnv) !== verifyMaxShift) {
+    log.warn(`[Render] HF_DE_VERIFY_MAX_SHIFT out of range [1,64]; using ${verifyMaxShift}`, {
       raw: rawShiftEnv,
     });
   }
@@ -561,10 +560,9 @@ export async function verifyDrawElementSample(
   const { log, stats, verifyMinDb, verifyMaxShift } = ctx;
   const truth = session.deVerifyFrames?.get(idx);
   if (!truth) return;
-  // The shift metric is observe-only and its ffmpeg chain uses `blend`,
-  // which the bootstrap preflight doesn't cover — run it under its own
-  // catch so a shift failure can't forfeit the enforced PSNR result too.
-  // Log and move on: the PSNR gate stays exactly as strong as on main.
+  // The shift chain's `blend` filter is not preflighted — run it under its
+  // own catch so a shift failure can't forfeit the enforced PSNR result: the
+  // sample keeps exactly main's PSNR strength.
   const shiftP = regionShift(buf, truth).catch((err: unknown) => {
     log.warn("[Render] drawElement region-shift sample failed; metric skipped", {
       frame: idx,

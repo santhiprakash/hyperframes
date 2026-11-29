@@ -106,19 +106,22 @@ describe("resolveDeVerifyMinDb", () => {
 });
 
 describe("resolveDeVerifyMaxShift", () => {
-  it("is observe-only (undefined) when unset and honors an in-range override", async () => {
+  it("defaults to the calibrated ceiling 2 when unset and honors an in-range override", async () => {
     const { resolveDeVerifyMaxShift } = await import("./psnr.js");
     setEnv("HF_DE_VERIFY_MAX_SHIFT", undefined);
-    expect(resolveDeVerifyMaxShift()).toBeUndefined();
+    // Sabotage assertion: main's gate is absent; v2 must arm by default in
+    // the gap between deterministic clean renders (0-1) and missing
+    // low-contrast content (3-5).
+    expect(resolveDeVerifyMaxShift()).toBe(2);
     setEnv("HF_DE_VERIFY_MAX_SHIFT", "8");
     expect(resolveDeVerifyMaxShift()).toBe(8);
   });
 
-  it("stays observe-only for out-of-range or malformed values", async () => {
+  it("falls back to 2 for out-of-range or malformed values", async () => {
     const { resolveDeVerifyMaxShift } = await import("./psnr.js");
-    for (const bad of ["0", "65", "banana", ""]) {
+    for (const bad of ["0", "65", "banana", "", "-1"]) {
       setEnv("HF_DE_VERIFY_MAX_SHIFT", bad);
-      expect(resolveDeVerifyMaxShift()).toBeUndefined();
+      expect(resolveDeVerifyMaxShift()).toBe(2);
     }
   });
 });

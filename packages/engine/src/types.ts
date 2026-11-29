@@ -460,6 +460,7 @@ export interface CapturePerfSummary {
   deWorkerEncode: boolean;
   /** Self-verification ground-truth samples armed at init (0 = verification off/skipped). */
   deVerifyArmed: number;
+  deVerifyTruthUnstable: number;
   /** Wall-clock cost of capturing the ground-truth samples at init. */
   deVerifyInitMs: number;
   /** Clip-cut boundary frames routed to per-frame screenshot (Lim 6). */

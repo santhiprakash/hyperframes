@@ -790,7 +790,7 @@ describe("assertDiskSampleVerified", () => {
     });
   });
 
-  it("observes but does not reject a shift breach while the gate is unarmed", () => {
+  it("tolerates a caller that passes an undefined ceiling (gate unarmed on that path)", () => {
     expect(() =>
       assertDiskSampleVerified({ db: 44, shift: 13 }, 32, undefined, 7, 1),
     ).not.toThrow();

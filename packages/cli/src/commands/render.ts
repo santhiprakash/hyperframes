@@ -2059,6 +2059,7 @@ function trackRenderMetrics(
     gpuRenderer: perf?.drawElement?.gpuRenderer,
     deWorkerEncode: perf?.drawElement?.workerEncode,
     deVerifyArmed: perf?.drawElement?.verifyArmed,
+    deVerifyTruthUnstable: perf?.drawElement?.verifyTruthUnstable,
     deVerifyChecked: perf?.drawElement?.verifyChecked,
     deVerifyMinDb: perf?.drawElement?.verifyMinDb,
     deVerifyMaxShiftObserved: perf?.drawElement?.verifyMaxShiftObserved,

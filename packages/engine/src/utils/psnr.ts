@@ -100,17 +100,16 @@ export async function regionShift(a: Buffer, b: Buffer): Promise<number> {
 }
 
 /**
- * The drawElement self-verify region-shift ceiling (1/255 channel units), or
- * undefined when HF_DE_VERIFY_MAX_SHIFT is unset: the gate is observe-only
- * by default, so the shift is still measured and logged per verified sample
- * but a breach feeds `verifyMaxShiftObserved` telemetry instead of falling
- * back: fixture calibration found clean renders sitting at 18-27/255 on
- * compositor-animated content, where any hard default trips. A set value in
- * [1, 64] turns the gate on at that ceiling.
+ * The drawElement self-verify region-shift ceiling (1/255 channel units),
+ * defaulting to 2: fixture calibration found deterministic clean renders at
+ * 0-1/255 and fully-missing low-contrast content at 3-5/255 (#3345), and
+ * samples whose truth reference itself is nondeterministic are skipped at
+ * arming (frameCapture) instead of being held to this ceiling. HF_DE_VERIFY_MAX_SHIFT
+ * overrides within [1,64]; out-of-range or malformed values fall back to 2.
  */
-export function resolveDeVerifyMaxShift(): number | undefined {
+export function resolveDeVerifyMaxShift(): number {
   const raw = process.env.HF_DE_VERIFY_MAX_SHIFT;
-  if (raw === undefined) return undefined;
+  if (raw === undefined) return 2;
   const n = Number(raw);
-  return Number.isFinite(n) && n >= 1 && n <= 64 ? n : undefined;
+  return Number.isFinite(n) && n >= 1 && n <= 64 ? n : 2;
 }

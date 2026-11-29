@@ -67,6 +67,7 @@ function fallbackPerf(overrides: Partial<CapturePerfSummary>): CapturePerfSummar
     deFallbackTrigger: "filter:blur",
     deWorkerEncode: false,
     deVerifyArmed: 0,
+    deVerifyTruthUnstable: 0,
     deVerifyInitMs: 0,
     deBoundaryFrames: 0,
     deNcprFallbacks: 0,
@@ -96,6 +97,7 @@ function drawElementPerf(overrides: Partial<CapturePerfSummary> = {}): CapturePe
     // deGateReason and deFallbackTrigger intentionally absent — drawElement ran.
     deWorkerEncode: true,
     deVerifyArmed: 3,
+    deVerifyTruthUnstable: 0,
     deVerifyInitMs: 400,
     deBoundaryFrames: 0,
     deNcprFallbacks: 0,

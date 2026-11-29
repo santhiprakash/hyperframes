@@ -370,12 +370,12 @@ mock.module("@hyperframes/engine", () => ({
     }
   },
   resolveDeVerifyMaxShift: () => {
-    // Mirrors the real resolver (observe-only when unset): the drain tests
-    // arm/disarm the shift gate through HF_DE_VERIFY_MAX_SHIFT.
+    // Mirrors the real resolver (default 2; env overrides [1,64]): the
+    // drain tests arm/loosen the shift gate through HF_DE_VERIFY_MAX_SHIFT.
     const raw = process.env.HF_DE_VERIFY_MAX_SHIFT;
-    if (raw === undefined) return undefined;
+    if (raw === undefined) return 2;
     const n = Number(raw);
-    return Number.isFinite(n) && n >= 1 && n <= 64 ? n : undefined;
+    return Number.isFinite(n) && n >= 1 && n <= 64 ? n : 2;
   },
   regionShift: async () => {
     if (regionShiftError) throw regionShiftError;
@@ -1484,9 +1484,10 @@ describe("runCaptureStreamingStage", () => {
     }
   });
 
-  it("rejects a verified frame when the region-shift gate trips while PSNR passes", async () => {
+  it("rejects by default the #3345 shape: low-contrast region missing while PSNR passes", async () => {
     // The #3345 failure shape: a low-contrast region is absent from the
     // drawElement frame but the whole-frame PSNR still clears the 32dB floor.
+    // No env is set — the gate is armed at the calibrated default ceiling.
     sessionWorkerEncodeEnabled = true;
     sessionVerifyFrames = new Map([[0, Buffer.from("truth")]]);
     samplePsnr = () => 44;
@@ -1494,7 +1495,7 @@ describe("runCaptureStreamingStage", () => {
     const prevBatch = process.env.HF_DE_BATCH;
     const prevShift = process.env.HF_DE_VERIFY_MAX_SHIFT;
     process.env.HF_DE_BATCH = "1";
-    process.env.HF_DE_VERIFY_MAX_SHIFT = "3";
+    delete process.env.HF_DE_VERIFY_MAX_SHIFT;
     const { runCaptureStreamingStage } = await import("./captureStreamingStage.js");
     const cfg = { forceScreenshot: false, ffmpegStreamingTimeout: 3_600_000 };
     const input = { ...createInput(cfg), totalFrames: 1, workerCount: 1 };
@@ -1517,13 +1518,13 @@ describe("runCaptureStreamingStage", () => {
 
     expect(caught).toBeInstanceOf(Error);
     expect((caught as Error).message).toContain("drawElement self-verify failed at frame 0");
-    expect((caught as Error).message).toContain("region shift 13/255 > 3/255");
+    expect((caught as Error).message).toContain("region shift 13/255 > 2/255");
   });
 
-  it("records a shift breach in verifyMaxShiftObserved without rejecting while the gate is observe-only", async () => {
-    // Same #3345 failure shape as the armed-gate test, but with
-    // HF_DE_VERIFY_MAX_SHIFT unset: the render completes and the observed
-    // max shift is surfaced for calibration telemetry instead.
+  it("honors an in-range ceiling override and still records the observed max shift", async () => {
+    // Same #3345 failure shape, but HF_DE_VERIFY_MAX_SHIFT=64 loosens the
+    // ceiling above the shift: the render completes and the observed max is
+    // surfaced for calibration telemetry instead.
     sessionWorkerEncodeEnabled = true;
     sessionVerifyFrames = new Map([[0, Buffer.from("truth")]]);
     samplePsnr = () => 44;
@@ -1531,7 +1532,7 @@ describe("runCaptureStreamingStage", () => {
     const prevBatch = process.env.HF_DE_BATCH;
     const prevShift = process.env.HF_DE_VERIFY_MAX_SHIFT;
     process.env.HF_DE_BATCH = "1";
-    delete process.env.HF_DE_VERIFY_MAX_SHIFT;
+    process.env.HF_DE_VERIFY_MAX_SHIFT = "64";
     const { runCaptureStreamingStage } = await import("./captureStreamingStage.js");
     const cfg = { forceScreenshot: false, ffmpegStreamingTimeout: 3_600_000 };
     const input = { ...createInput(cfg), totalFrames: 1, workerCount: 1 };
@@ -1593,8 +1594,8 @@ describe("runCaptureStreamingStage", () => {
   it("keeps the enforced PSNR check when the region-shift sample fails", async () => {
     // The shift metric's ffmpeg chain uses `blend`, which the bootstrap
     // preflight doesn't cover — a shift failure must not forfeit the PSNR
-    // result (the sample used to be skipped wholesale, letting the render
-    // pass below the dB floor unverified).
+    // result (a skipped sample would let the render pass below the dB
+    // floor unverified).
     sessionWorkerEncodeEnabled = true;
     sessionVerifyFrames = new Map([[0, Buffer.from("truth")]]);
     samplePsnr = () => 20;

@@ -724,11 +724,13 @@ export interface RenderPerfSummary {
     workerEncode: boolean;
     /** Self-verification ground-truth samples armed at init. */
     verifyArmed: number;
+    /** Self-verify samples skipped at init because the truth reference itself is nondeterministic. */
+    verifyTruthUnstable: number;
     /** Samples actually compared at drain time. */
     verifyChecked: number;
     /** Minimum PSNR across checked samples (dB; margin above the 32dB threshold). */
     verifyMinDb?: number;
-    /** Max worst-region mean shift (1/255) across checked samples; the observe-only shift gate's tuning signal. */
+    /** Max worst-region mean shift (1/255) across checked samples; the shift gate's tuning signal. */
     verifyMaxShiftObserved?: number;
     /** Init cost of capturing ground truth (ms). */
     verifyInitMs: number;
