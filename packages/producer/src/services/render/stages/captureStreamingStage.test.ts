@@ -83,6 +83,10 @@ let hangRiskSessionOpen = false;
 let primaryOpen: Promise<unknown> | null = null;
 let lastCreateSessionSignal: AbortSignal | undefined;
 let hangInitializeSession = false;
+// The worst-region shift the fake regionShift comparison reports (1/255 units),
+// and the error it throws instead when a test simulates a broken shift chain.
+let regionShiftValue = 0;
+let regionShiftError: Error | null = null;
 let failPrepareCaptureSessionForReuse = false;
 let initializeSessionErrorMessage = "initialize failed";
 const browserConsoleBuffer = ["[FrameCapture:ERROR] page.goto failed"];
@@ -364,6 +368,18 @@ mock.module("@hyperframes/engine", () => ({
     if (failPrepareCaptureSessionForReuse) {
       throw new Error("prepare reuse failed: ENOSPC");
     }
+  },
+  resolveDeVerifyMaxShift: () => {
+    // Mirrors the real resolver (observe-only when unset): the drain tests
+    // arm/disarm the shift gate through HF_DE_VERIFY_MAX_SHIFT.
+    const raw = process.env.HF_DE_VERIFY_MAX_SHIFT;
+    if (raw === undefined) return undefined;
+    const n = Number(raw);
+    return Number.isFinite(n) && n >= 1 && n <= 64 ? n : undefined;
+  },
+  regionShift: async () => {
+    if (regionShiftError) throw regionShiftError;
+    return regionShiftValue;
   },
   recaptureDrawElementFrameForVerify: async () => Buffer.from("frame"),
   spawnStreamingEncoder,
@@ -1466,6 +1482,181 @@ describe("runCaptureStreamingStage", () => {
     } finally {
       hangInitializeSession = false;
     }
+  });
+
+  it("rejects a verified frame when the region-shift gate trips while PSNR passes", async () => {
+    // The #3345 failure shape: a low-contrast region is absent from the
+    // drawElement frame but the whole-frame PSNR still clears the 32dB floor.
+    sessionWorkerEncodeEnabled = true;
+    sessionVerifyFrames = new Map([[0, Buffer.from("truth")]]);
+    samplePsnr = () => 44;
+    regionShiftValue = 13;
+    const prevBatch = process.env.HF_DE_BATCH;
+    const prevShift = process.env.HF_DE_VERIFY_MAX_SHIFT;
+    process.env.HF_DE_BATCH = "1";
+    process.env.HF_DE_VERIFY_MAX_SHIFT = "3";
+    const { runCaptureStreamingStage } = await import("./captureStreamingStage.js");
+    const cfg = { forceScreenshot: false, ffmpegStreamingTimeout: 3_600_000 };
+    const input = { ...createInput(cfg), totalFrames: 1, workerCount: 1 };
+
+    let caught: unknown;
+    try {
+      await runCaptureStreamingStage(input);
+    } catch (error) {
+      caught = error;
+    } finally {
+      sessionWorkerEncodeEnabled = false;
+      sessionVerifyFrames = undefined;
+      samplePsnr = () => 50;
+      regionShiftValue = 0;
+      if (prevBatch === undefined) delete process.env.HF_DE_BATCH;
+      else process.env.HF_DE_BATCH = prevBatch;
+      if (prevShift === undefined) delete process.env.HF_DE_VERIFY_MAX_SHIFT;
+      else process.env.HF_DE_VERIFY_MAX_SHIFT = prevShift;
+    }
+
+    expect(caught).toBeInstanceOf(Error);
+    expect((caught as Error).message).toContain("drawElement self-verify failed at frame 0");
+    expect((caught as Error).message).toContain("region shift 13/255 > 3/255");
+  });
+
+  it("records a shift breach in verifyMaxShiftObserved without rejecting while the gate is observe-only", async () => {
+    // Same #3345 failure shape as the armed-gate test, but with
+    // HF_DE_VERIFY_MAX_SHIFT unset: the render completes and the observed
+    // max shift is surfaced for calibration telemetry instead.
+    sessionWorkerEncodeEnabled = true;
+    sessionVerifyFrames = new Map([[0, Buffer.from("truth")]]);
+    samplePsnr = () => 44;
+    regionShiftValue = 13;
+    const prevBatch = process.env.HF_DE_BATCH;
+    const prevShift = process.env.HF_DE_VERIFY_MAX_SHIFT;
+    process.env.HF_DE_BATCH = "1";
+    delete process.env.HF_DE_VERIFY_MAX_SHIFT;
+    const { runCaptureStreamingStage } = await import("./captureStreamingStage.js");
+    const cfg = { forceScreenshot: false, ffmpegStreamingTimeout: 3_600_000 };
+    const input = { ...createInput(cfg), totalFrames: 1, workerCount: 1 };
+
+    let result:
+      | { success?: boolean; deDrainStats?: { verifyMaxShiftObserved?: number } }
+      | undefined;
+    let caught: unknown;
+    try {
+      result = await runCaptureStreamingStage(input);
+    } catch (error) {
+      caught = error;
+    } finally {
+      sessionWorkerEncodeEnabled = false;
+      sessionVerifyFrames = undefined;
+      samplePsnr = () => 50;
+      regionShiftValue = 0;
+      if (prevBatch === undefined) delete process.env.HF_DE_BATCH;
+      else process.env.HF_DE_BATCH = prevBatch;
+      if (prevShift === undefined) delete process.env.HF_DE_VERIFY_MAX_SHIFT;
+      else process.env.HF_DE_VERIFY_MAX_SHIFT = prevShift;
+    }
+
+    expect(caught).toBeUndefined();
+    expect(result?.success).toBe(true);
+    expect(result?.deDrainStats?.verifyMaxShiftObserved).toBe(13);
+  });
+
+  it("accepts a verified frame when both gates clear", async () => {
+    sessionWorkerEncodeEnabled = true;
+    sessionVerifyFrames = new Map([[0, Buffer.from("truth")]]);
+    samplePsnr = () => 48;
+    regionShiftValue = 1;
+    const prevBatch = process.env.HF_DE_BATCH;
+    process.env.HF_DE_BATCH = "1";
+    const { runCaptureStreamingStage } = await import("./captureStreamingStage.js");
+    const cfg = { forceScreenshot: false, ffmpegStreamingTimeout: 3_600_000 };
+    const input = { ...createInput(cfg), totalFrames: 1, workerCount: 1 };
+
+    let result: { success?: boolean } | undefined;
+    let caught: unknown;
+    try {
+      result = await runCaptureStreamingStage(input);
+    } catch (error) {
+      caught = error;
+    } finally {
+      sessionWorkerEncodeEnabled = false;
+      sessionVerifyFrames = undefined;
+      samplePsnr = () => 50;
+      regionShiftValue = 0;
+      if (prevBatch === undefined) delete process.env.HF_DE_BATCH;
+      else process.env.HF_DE_BATCH = prevBatch;
+    }
+
+    expect(caught).toBeUndefined();
+    expect(result?.success).toBe(true);
+  });
+
+  it("keeps the enforced PSNR check when the region-shift sample fails", async () => {
+    // The shift metric's ffmpeg chain uses `blend`, which the bootstrap
+    // preflight doesn't cover — a shift failure must not forfeit the PSNR
+    // result (the sample used to be skipped wholesale, letting the render
+    // pass below the dB floor unverified).
+    sessionWorkerEncodeEnabled = true;
+    sessionVerifyFrames = new Map([[0, Buffer.from("truth")]]);
+    samplePsnr = () => 20;
+    regionShiftError = new Error("No such filter: 'blend'");
+    const prevBatch = process.env.HF_DE_BATCH;
+    process.env.HF_DE_BATCH = "1";
+    const { runCaptureStreamingStage } = await import("./captureStreamingStage.js");
+    const cfg = { forceScreenshot: false, ffmpegStreamingTimeout: 3_600_000 };
+    const input = { ...createInput(cfg), totalFrames: 1, workerCount: 1 };
+
+    let caught: unknown;
+    try {
+      await runCaptureStreamingStage(input);
+    } catch (error) {
+      caught = error;
+    } finally {
+      sessionWorkerEncodeEnabled = false;
+      sessionVerifyFrames = undefined;
+      samplePsnr = () => 50;
+      regionShiftError = null;
+      if (prevBatch === undefined) delete process.env.HF_DE_BATCH;
+      else process.env.HF_DE_BATCH = prevBatch;
+    }
+
+    expect(caught).toBeInstanceOf(Error);
+    expect((caught as Error).message).toContain("drawElement self-verify failed at frame 0");
+    expect((caught as Error).message).toContain("20.0dB < 32dB");
+  });
+
+  it("accepts a verified frame when only the region-shift sample fails", async () => {
+    // Same isolation: a passing PSNR with a failed shift metric completes
+    // the render and records no observed max shift.
+    sessionWorkerEncodeEnabled = true;
+    sessionVerifyFrames = new Map([[0, Buffer.from("truth")]]);
+    samplePsnr = () => 48;
+    regionShiftError = new Error("No such filter: 'blend'");
+    const prevBatch = process.env.HF_DE_BATCH;
+    process.env.HF_DE_BATCH = "1";
+    const { runCaptureStreamingStage } = await import("./captureStreamingStage.js");
+    const cfg = { forceScreenshot: false, ffmpegStreamingTimeout: 3_600_000 };
+    const input = { ...createInput(cfg), totalFrames: 1, workerCount: 1 };
+
+    let result:
+      | { success?: boolean; deDrainStats?: { verifyMaxShiftObserved?: number } }
+      | undefined;
+    let caught: unknown;
+    try {
+      result = await runCaptureStreamingStage(input);
+    } catch (error) {
+      caught = error;
+    } finally {
+      sessionWorkerEncodeEnabled = false;
+      sessionVerifyFrames = undefined;
+      samplePsnr = () => 50;
+      regionShiftError = null;
+      if (prevBatch === undefined) delete process.env.HF_DE_BATCH;
+      else process.env.HF_DE_BATCH = prevBatch;
+    }
+
+    expect(caught).toBeUndefined();
+    expect(result?.success).toBe(true);
+    expect(result?.deDrainStats?.verifyMaxShiftObserved).toBeUndefined();
   });
 });
 

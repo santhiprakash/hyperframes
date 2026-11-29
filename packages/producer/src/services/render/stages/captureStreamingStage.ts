@@ -64,6 +64,8 @@ import {
   getCapturePerfSummary,
   retainCapturePerf,
   psnrDb,
+  regionShift,
+  resolveDeVerifyMaxShift,
   resolveDeVerifyMinDb,
   recaptureDrawElementFrameForVerify,
   completeDeferredDrawElementInit,
@@ -388,6 +390,8 @@ export interface CaptureStreamingStageInput {
 export interface DeDrainStats {
   verifyChecked: number;
   verifyMinDb?: number;
+  /** Max worst-region mean shift (1/255) seen across verified samples; the observe-only gate's tuning signal. */
+  verifyMaxShiftObserved?: number;
   blankSuspects: number;
   blankDeterministicAccepts: number;
   blankRecaptures: number;
@@ -440,9 +444,12 @@ function createDrainFrameGuard(args: {
   //    by the PSNR verify samples rather than the size heuristic, which has
   //    no stable median yet.
   // 2. Self-verification: at K sampled indices, compare the DE frame against
-  //    its pre-injection screenshot ground truth (session.deVerifyFrames).
-  //    PSNR below HF_DE_VERIFY_MIN_DB (default 32; natural DE-vs-screenshot
-  //    agreement measures ≥45, damage <30) → verification error.
+  //    its pre-injection screenshot ground truth (session.deVerifyFrames):
+  //    a. PSNR below HF_DE_VERIFY_MIN_DB (default 32) fails closed: a
+  //       whole-frame magnitude average a missing low-contrast element gets
+  //       diluted under (#3345).
+  //    b. Region shift above HF_DE_VERIFY_MAX_SHIFT (observe-only when unset;
+  //       1/255 worst ~96px region mean): encoder noise cancels, absence cannot.
   // A DrawElementVerificationError propagates to the orchestrator, which
   // re-renders the whole job via the screenshot path (never-wrong fallback).
   // Clamp to a defensible band: below ~10dB even severe damage passes (the
@@ -453,10 +460,17 @@ function createDrainFrameGuard(args: {
   // never apply different PSNR floors to the same composition. The warn stays
   // here because only this path has a logger in scope.
   const verifyMinDb = resolveDeVerifyMinDb();
+  const verifyMaxShift = resolveDeVerifyMaxShift();
   const rawEnv = process.env.HF_DE_VERIFY_MIN_DB;
   if (rawEnv !== undefined && Number(rawEnv) !== verifyMinDb) {
     log.warn(`[Render] HF_DE_VERIFY_MIN_DB out of range [10,60]; using ${verifyMinDb}`, {
       raw: rawEnv,
+    });
+  }
+  const rawShiftEnv = process.env.HF_DE_VERIFY_MAX_SHIFT;
+  if (rawShiftEnv !== undefined && verifyMaxShift === undefined) {
+    log.warn("[Render] HF_DE_VERIFY_MAX_SHIFT out of range [1,64]; shift gate stays observe-only", {
+      raw: rawShiftEnv,
     });
   }
   const sizes: number[] = [];
@@ -525,7 +539,7 @@ function createDrainFrameGuard(args: {
       sizes.push(buf.length);
       if (sizes.length > 60) sizes.shift();
     }
-    await verifyDrawElementSample(session, idx, buf, { log, stats, verifyMinDb });
+    await verifyDrawElementSample(session, idx, buf, { log, stats, verifyMinDb, verifyMaxShift });
     return buf;
   };
 }
@@ -538,13 +552,26 @@ export async function verifyDrawElementSample(
   ctx: {
     log: CaptureStreamingStageInput["log"];
     /** Telemetry counters; the stages that report none pass nothing. */
-    stats?: Pick<DeDrainStats, "verifyChecked" | "verifyMinDb">;
+    stats?: Pick<DeDrainStats, "verifyChecked" | "verifyMinDb" | "verifyMaxShiftObserved">;
     verifyMinDb: number;
+    /** Worst-region shift ceiling; absent on paths that verify PSNR only. */
+    verifyMaxShift?: number | undefined;
   },
 ): Promise<void> {
-  const { log, stats, verifyMinDb } = ctx;
+  const { log, stats, verifyMinDb, verifyMaxShift } = ctx;
   const truth = session.deVerifyFrames?.get(idx);
   if (!truth) return;
+  // The shift metric is observe-only and its ffmpeg chain uses `blend`,
+  // which the bootstrap preflight doesn't cover — run it under its own
+  // catch so a shift failure can't forfeit the enforced PSNR result too.
+  // Log and move on: the PSNR gate stays exactly as strong as on main.
+  const shiftP = regionShift(buf, truth).catch((err: unknown) => {
+    log.warn("[Render] drawElement region-shift sample failed; metric skipped", {
+      frame: idx,
+      error: err instanceof Error ? err.message : String(err),
+    });
+    return undefined;
+  });
   let db: number;
   try {
     db = await psnrDb(buf, truth);
@@ -557,7 +584,11 @@ export async function verifyDrawElementSample(
     });
     return;
   }
-  if (db < verifyMinDb) {
+  const shift = await shiftP;
+  if (
+    db < verifyMinDb ||
+    (shift !== undefined && verifyMaxShift !== undefined && shift > verifyMaxShift)
+  ) {
     // Keep the mismatched pair for diagnosis (tmpdir; OS-reaped).
     const dumpDir = await mkdtemp(join(tmpdir(), "hf-de-verify-fail-")).catch(() => null);
     if (dumpDir) {
@@ -566,18 +597,33 @@ export async function verifyDrawElementSample(
         writeFile(join(dumpDir, `frame-${idx}-truth.jpg`), truth),
       ]).catch(() => {});
     }
-    throw new DrawElementVerificationError(
-      `drawElement self-verify failed at frame ${idx}: ${db.toFixed(1)}dB < ${verifyMinDb}dB vs pre-injection screenshot${dumpDir ? ` (pair: ${dumpDir})` : ""}`,
-      { kind: "psnr", frameIndex: idx, failedDb: db, verifyThresholdDb: verifyMinDb },
-    );
+    if (db < verifyMinDb) {
+      throw new DrawElementVerificationError(
+        `drawElement self-verify failed at frame ${idx}: ${db.toFixed(1)}dB < ${verifyMinDb}dB vs pre-injection screenshot${dumpDir ? ` (pair: ${dumpDir})` : ""}`,
+        { kind: "psnr", frameIndex: idx, failedDb: db, verifyThresholdDb: verifyMinDb },
+      );
+    }
+    if (shift !== undefined && verifyMaxShift !== undefined) {
+      throw new DrawElementVerificationError(
+        `drawElement self-verify failed at frame ${idx}: region shift ${shift}/255 > ${verifyMaxShift}/255 vs pre-injection screenshot; a low-contrast region is absent from the drawElement frame${dumpDir ? ` (pair: ${dumpDir})` : ""}`,
+        { kind: "shift", frameIndex: idx, failedShift: shift, verifyMaxShift },
+      );
+    }
   }
   if (stats) {
     stats.verifyChecked += 1;
     stats.verifyMinDb = stats.verifyMinDb === undefined ? db : Math.min(stats.verifyMinDb, db);
+    if (shift !== undefined) {
+      stats.verifyMaxShiftObserved =
+        stats.verifyMaxShiftObserved === undefined
+          ? shift
+          : Math.max(stats.verifyMaxShiftObserved, shift);
+    }
   }
   log.info("[Render] drawElement self-verify passed", {
     frame: idx,
     psnrDb: db === Infinity ? "inf" : Number(db.toFixed(1)),
+    regionShift: shift === undefined ? "skipped" : shift,
   });
 }
 

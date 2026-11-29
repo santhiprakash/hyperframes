@@ -107,6 +107,8 @@ export interface RenderObservabilityTelemetryPayload {
   captureDeFallbackFailedDb?: number;
   captureDeFallbackFrameIndex?: number;
   captureDeFallbackThresholdDb?: number;
+  captureDeFallbackFailedShift?: number;
+  captureDeFallbackMaxShift?: number;
   /** Non-DE parallel-streaming router outcome ("screenshot" | "beginframe" —
    * routed; "eligible_off" — would route but the kill switch is off). */
   captureParallelStream?: string;
@@ -191,6 +193,8 @@ function renderObservabilityEventProperties(props: RenderObservabilityTelemetryP
     de_fallback_failed_db: props.captureDeFallbackFailedDb,
     de_fallback_frame_index: props.captureDeFallbackFrameIndex,
     de_fallback_threshold_db: props.captureDeFallbackThresholdDb,
+    de_fallback_failed_shift: props.captureDeFallbackFailedShift,
+    de_fallback_max_shift: props.captureDeFallbackMaxShift,
     capture_parallel_stream: props.captureParallelStream,
     chrome_browser_rss_peak_mb: props.captureChromeBrowserRssPeakMb,
     chrome_renderer_rss_peak_mb: props.captureChromeRendererRssPeakMb,
@@ -436,12 +440,15 @@ export function trackRenderComplete(
     deVerifyArmed?: number;
     deVerifyChecked?: number;
     deVerifyMinDb?: number;
+    deVerifyMaxShiftObserved?: number;
     deVerifyInitMs?: number;
     deSelfVerifyFallback?: boolean;
     deFallbackReason?: string;
     deFallbackFailedDb?: number;
     deFallbackFrameIndex?: number;
     deFallbackThresholdDb?: number;
+    deFallbackFailedShift?: number;
+    deFallbackMaxShift?: number;
     deBlankSuspects?: number;
     deBlankDeterministicAccepts?: number;
     deBlankRecaptures?: number;
@@ -605,6 +612,7 @@ export function trackRenderComplete(
       de_verify_armed: props.deVerifyArmed,
       de_verify_checked: props.deVerifyChecked,
       de_verify_min_db: props.deVerifyMinDb,
+      de_verify_max_shift_observed: props.deVerifyMaxShiftObserved,
       de_verify_init_ms: props.deVerifyInitMs,
       de_self_verify_fallback: directOrCapture(
         props.deSelfVerifyFallback,
@@ -624,6 +632,14 @@ export function trackRenderComplete(
         props.captureDeFallbackThresholdDb,
       ),
       de_router_breaker_off: props.deRouterBreakerOff,
+      de_fallback_failed_shift: directOrCapture(
+        props.deFallbackFailedShift,
+        props.captureDeFallbackFailedShift,
+      ),
+      de_fallback_max_shift: directOrCapture(
+        props.deFallbackMaxShift,
+        props.captureDeFallbackMaxShift,
+      ),
       de_blank_suspects: props.deBlankSuspects,
       de_blank_deterministic_accepts: props.deBlankDeterministicAccepts,
       de_blank_recaptures: props.deBlankRecaptures,

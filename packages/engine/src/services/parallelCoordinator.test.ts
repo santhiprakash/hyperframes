@@ -2,7 +2,10 @@ import { availableParallelism, totalmem } from "os";
 import { join } from "path";
 import { getHeapStatistics } from "v8";
 import { afterEach, describe, it, expect, vi } from "vitest";
+import { mkdtemp, rm, writeFile } from "fs/promises";
+import { tmpdir } from "os";
 import {
+  assertDiskSampleVerified,
   calculateOptimalWorkers,
   computeWorkerSizing,
   createPoolFailureHandler,
@@ -14,6 +17,7 @@ import {
   formatWorkerFailure,
   isFfmpegInfrastructureFailure,
   isPoolFatalWorkerFailure,
+  metricsForDiskSample,
   selectVerifySampleIndicesForTask,
   selectWorkerDiagnostics,
   shouldDisableBrowserPoolForParallelWorker,
@@ -24,8 +28,17 @@ import {
   resolveParallelDeVerifySamples,
   type WorkerResult,
 } from "./parallelCoordinator.js";
+import { getDrawElementVerificationDetails } from "./frameCapture.js";
 import type { EngineConfig } from "../config.js";
 import { CaptureFailure } from "./captureFailure.js";
+import { psnrDb, regionShift } from "../utils/psnr.js";
+
+vi.mock("../utils/psnr.js", () => ({
+  psnrDb: vi.fn(async () => 44),
+  regionShift: vi.fn(async () => 0),
+  resolveDeVerifyMinDb: vi.fn(() => 32),
+  resolveDeVerifyMaxShift: vi.fn(() => undefined),
+}));
 
 describe("parallel worker phase deadline", () => {
   it("fails a wedged operation with phase and browser diagnostics before the aggregate watchdog", async () => {
@@ -753,5 +766,94 @@ describe("createPoolFailureHandler", () => {
     expect(hook).not.toHaveBeenCalled();
     expect(peerController.signal.aborted).toBe(false);
     expect(handler.firstFatalFailure()).toBeUndefined();
+  });
+});
+
+describe("assertDiskSampleVerified", () => {
+  it("throws kind='shift' when a low-contrast region is missing but PSNR passes", () => {
+    // The #3345 failure shape on the disk path: whole-frame PSNR clears the
+    // floor while a region is fully absent.
+    let caught: unknown;
+    try {
+      assertDiskSampleVerified({ db: 44, shift: 13 }, 32, 3, 7, 1);
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(Error);
+    expect((caught as Error).message).toContain("drawElement self-verify failed at frame 7");
+    expect((caught as Error).message).toContain("region shift 13/255 > 3/255");
+    expect(getDrawElementVerificationDetails(caught)).toEqual({
+      kind: "shift",
+      frameIndex: 7,
+      failedShift: 13,
+      verifyMaxShift: 3,
+    });
+  });
+
+  it("observes but does not reject a shift breach while the gate is unarmed", () => {
+    expect(() =>
+      assertDiskSampleVerified({ db: 44, shift: 13 }, 32, undefined, 7, 1),
+    ).not.toThrow();
+  });
+
+  it("still throws kind='psnr' below the dB floor even with zero shift", () => {
+    expect(() => assertDiskSampleVerified({ db: 20, shift: 0 }, 32, 3, 7, 1)).toThrow(
+      /20\.0dB < 32dB/,
+    );
+  });
+
+  it("does not trip an armed shift gate when the shift metric was skipped", () => {
+    expect(() => assertDiskSampleVerified({ db: 44, shift: undefined }, 32, 3, 7, 1)).not.toThrow();
+  });
+
+  it("still enforces the dB floor when the shift metric was skipped", () => {
+    expect(() => assertDiskSampleVerified({ db: 20, shift: undefined }, 32, 3, 7, 1)).toThrow(
+      /20\.0dB < 32dB/,
+    );
+  });
+
+  it("passes a sample that clears both gates", () => {
+    expect(() => assertDiskSampleVerified({ db: 48, shift: 2 }, 32, 3, 7, 1)).not.toThrow();
+  });
+});
+
+describe("metricsForDiskSample", () => {
+  const writeSample = async (): Promise<{ dir: string; framePath: string }> => {
+    const dir = await mkdtemp(join(tmpdir(), "hf-de-verify-test-"));
+    const framePath = join(dir, "frame.jpg");
+    await writeFile(framePath, Buffer.from("captured"));
+    return { dir, framePath };
+  };
+
+  it("keeps the PSNR result when the region-shift sample fails", async () => {
+    // The shift metric's ffmpeg chain uses `blend`, which the bootstrap
+    // preflight doesn't check — a shift-side failure must not forfeit the
+    // enforced PSNR result or hit the infrastructure abort below.
+    vi.mocked(regionShift).mockRejectedValueOnce(new Error("No such filter: 'blend'"));
+    const { dir, framePath } = await writeSample();
+    try {
+      expect(await metricsForDiskSample(framePath, Buffer.from("truth"), 1, 7)).toEqual({
+        db: 44,
+        shift: undefined,
+      });
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("still aborts on a PSNR-side infrastructure failure", async () => {
+    // The abort moves wholesale → per-side: only the enforced check's own
+    // ffmpeg failure means the safety net can't run.
+    vi.mocked(psnrDb).mockRejectedValueOnce(
+      Object.assign(new Error("spawn ffmpeg ENOENT"), { code: "ENOENT" }),
+    );
+    const { dir, framePath } = await writeSample();
+    try {
+      await expect(metricsForDiskSample(framePath, Buffer.from("truth"), 1, 7)).rejects.toThrow(
+        /self-verify aborted/,
+      );
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });

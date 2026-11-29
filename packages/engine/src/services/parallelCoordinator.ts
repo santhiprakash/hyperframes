@@ -27,7 +27,12 @@ import {
   type BeforeCaptureHook,
 } from "./frameCapture.js";
 import { retainCapturePerf } from "./pageTextBounds.js";
-import { psnrDb, resolveDeVerifyMinDb } from "../utils/psnr.js";
+import {
+  psnrDb,
+  regionShift,
+  resolveDeVerifyMaxShift,
+  resolveDeVerifyMinDb,
+} from "../utils/psnr.js";
 // Hard ceiling on `--workers N`: past it, CDP dispatch through Node's event loop and OS scheduling noise
 // outweigh more parallelism. Raised 10 -> 24 in hf#732 so 32-96+ core hosts can use their cores.
 import { ABSOLUTE_MAX_WORKERS } from "../utils/workerLimits.js";
@@ -820,27 +825,60 @@ function logParDebug(message: () => string): void {
 }
 
 /**
- * Throw the verification error for a sample below the PSNR floor; log the
- * pass otherwise. Split from the sampling loop for the complexity gate.
+ * Throw the verification error for a sample that breaches either gate — below
+ * the PSNR floor (magnitude damage) or above the region-shift ceiling
+ * (low-contrast content missing, issue #3345); log the pass otherwise. Split
+ * from the sampling loop for the complexity gate.
+ *
+ * `metrics.shift` is undefined when the observe-only shift sample failed —
+ * the enforced PSNR gate still runs, the shift gate is skipped for it.
+ *
+ * Exported for testing; the gate decision is a pure metrics read.
  */
-function assertDiskSampleAboveFloor(
-  db: number,
+export function assertDiskSampleVerified(
+  metrics: { db: number; shift: number | undefined },
   verifyMinDb: number,
+  verifyMaxShift: number | undefined,
   idx: number,
   workerId: number,
 ): void {
-  if (db < verifyMinDb) {
+  if (metrics.db < verifyMinDb) {
     // Message keeps the contiguous "drawElement self-verify" phrase —
     // captureFailure's VERIFICATION_ERROR_PATTERNS classifies on it.
     throw new DrawElementVerificationError(
       `drawElement self-verify failed at frame ${idx} (disk path, worker ${workerId}): ` +
-        `${db.toFixed(1)}dB < ${verifyMinDb}dB vs pre-injection screenshot`,
-      { kind: "psnr", frameIndex: idx, failedDb: db, verifyThresholdDb: verifyMinDb },
+        `${metrics.db.toFixed(1)}dB < ${verifyMinDb}dB vs pre-injection screenshot`,
+      {
+        kind: "psnr",
+        frameIndex: idx,
+        failedDb: metrics.db,
+        verifyThresholdDb: verifyMinDb,
+      },
     );
   }
+  if (
+    verifyMaxShift !== undefined &&
+    metrics.shift !== undefined &&
+    metrics.shift > verifyMaxShift
+  ) {
+    throw new DrawElementVerificationError(
+      `drawElement self-verify failed at frame ${idx} (disk path, worker ${workerId}): ` +
+        `region shift ${metrics.shift}/255 > ${verifyMaxShift}/255 vs pre-injection screenshot; ` +
+        "a low-contrast region is absent from the drawElement frame",
+      {
+        kind: "shift",
+        frameIndex: idx,
+        failedShift: metrics.shift,
+        verifyMaxShift,
+      },
+    );
+  }
+  // The observed max only feeds telemetry on the streaming drain
+  // (verifyMaxShiftObserved); the disk path logs each sample's shift here.
   console.error(
     `[Parallel] drawElement disk self-verify passed (worker ${workerId}, frame ${idx}, ` +
-      `${db === Infinity ? "inf" : db.toFixed(1)}dB)`,
+      `${metrics.db === Infinity ? "inf" : metrics.db.toFixed(1)}dB, ` +
+      `shift ${metrics.shift === undefined ? "skipped" : `${metrics.shift}/255`})`,
   );
 }
 
@@ -868,20 +906,29 @@ export function isFfmpegInfrastructureFailure(err: unknown): boolean {
 
 /**
  * Compare one captured frame file against its ground truth. Returns the
- * PSNR, or null on per-sample noise (readFile races, transient EPERM,
- * unparseable ffmpeg output on a single sample) — a skipped sample is not
- * damage evidence and must not fail the capture. Re-throws when the error
- * shape indicates the ffmpeg install itself is broken (missing binary or
- * missing `psnr` filter): the drawElement self-verify safety net cannot
- * possibly run in that state, and continuing would silently ship every
- * remaining frame unverified.
+ * PSNR + worst-region shift — `shift` is undefined when the shift sample
+ * itself failed — or null on per-sample noise (readFile races, transient
+ * EPERM, unparseable ffmpeg output on a single sample): a skipped sample is
+ * not damage evidence and must not fail the capture. Re-throws when the PSNR
+ * side's error shape indicates the ffmpeg install itself is broken (missing
+ * binary or a missing `psnr` filter): the drawElement self-verify safety net
+ * cannot possibly run in that state, and continuing would silently ship
+ * every remaining frame unverified.
+ *
+ * The shift metric is observe-only and its ffmpeg chain uses `blend`, which
+ * the bootstrap preflight doesn't cover — it runs under its own catch (log
+ * and move on) so a shift failure can neither forfeit the enforced PSNR
+ * result nor hit the infrastructure abort. The PSNR gate stays exactly as
+ * strong as on main.
+ *
+ * Exported for testing.
  */
-async function psnrForDiskSample(
+export async function metricsForDiskSample(
   framePath: string,
   truth: Buffer,
   workerId: number,
   idx: number,
-): Promise<number | null> {
+): Promise<{ db: number; shift: number | undefined } | null> {
   const skipSample = (err: unknown): null => {
     console.warn(
       `[Parallel] drawElement disk self-verify sample skipped (worker ${workerId}, ` +
@@ -896,8 +943,19 @@ async function psnrForDiskSample(
   } catch (err) {
     return skipSample(err);
   }
+  // The shift metric runs under its own catch (see docblock above) — a shift
+  // failure can neither forfeit the enforced PSNR result nor hit the
+  // infrastructure abort.
+  const shiftP = regionShift(frame, truth).catch((err: unknown) => {
+    console.warn(
+      `[Parallel] drawElement disk region-shift sample failed (worker ${workerId}, ` +
+        `frame ${idx}); metric skipped: ${err instanceof Error ? err.message : String(err)}`,
+    );
+    return undefined;
+  });
   try {
-    return await psnrDb(frame, truth);
+    const db = await psnrDb(frame, truth);
+    return { db, shift: await shiftP };
   } catch (err) {
     if (isFfmpegInfrastructureFailure(err)) {
       const detail = err instanceof Error ? err.message : String(err);
@@ -915,8 +973,8 @@ async function psnrForDiskSample(
 }
 
 // Branches are the gate conditions themselves (mode/armed/streaming guards +
-// per-sample skip/breach) — already decomposed into psnrForDiskSample +
-// assertDiskSampleAboveFloor; further splitting obscures the check.
+// per-sample skip/breach) — already decomposed into metricsForDiskSample +
+// assertDiskSampleVerified; further splitting obscures the check.
 // fallow-ignore-next-line complexity
 export async function verifyDiskDrawElementSamples(
   session: CaptureSession,
@@ -928,15 +986,16 @@ export async function verifyDiskDrawElementSamples(
   const truths = session.deVerifyFrames;
   if (!truths || truths.size === 0) return;
   const verifyMinDb = resolveDeVerifyMinDb();
+  const verifyMaxShift = resolveDeVerifyMaxShift();
   const ext = session.options.format === "png" ? "png" : "jpg";
   const offset = task.outputFrameOffset ?? 0;
   for (const idx of selectVerifySampleIndicesForTask(truths.keys(), task)) {
     const truth = truths.get(idx);
     if (!truth) continue;
     const framePath = join(task.outputDir, `frame_${String(idx - offset).padStart(6, "0")}.${ext}`);
-    const db = await psnrForDiskSample(framePath, truth, task.workerId, idx);
-    if (db === null) continue;
-    assertDiskSampleAboveFloor(db, verifyMinDb, idx, task.workerId);
+    const metrics = await metricsForDiskSample(framePath, truth, task.workerId, idx);
+    if (metrics === null) continue;
+    assertDiskSampleVerified(metrics, verifyMinDb, verifyMaxShift, idx, task.workerId);
   }
 }
 
