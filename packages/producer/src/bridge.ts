@@ -66,10 +66,12 @@ export const HF_BRIDGE_SCRIPT = `(function() {
       },
     });
     hf.seek = function(t, options) {
+      var vtm = window.__HF_VIRTUAL_TIME__;
+      if (vtm && typeof vtm.beginSeek === "function") vtm.beginSeek();
       p.renderSeek(t, options);
       var nextTimeMs = (Math.max(0, Number(t) || 0)) * 1000;
-      if (window.__HF_VIRTUAL_TIME__ && typeof window.__HF_VIRTUAL_TIME__.seekToTime === "function") {
-        window.__HF_VIRTUAL_TIME__.seekToTime(nextTimeMs);
+      if (vtm && typeof vtm.seekToTime === "function") {
+        vtm.seekToTime(nextTimeMs);
       }
       seekSameOriginChildFrames(window, nextTimeMs);
     };
